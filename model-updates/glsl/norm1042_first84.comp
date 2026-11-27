@@ -1,0 +1,77 @@
+#version 450
+#define LANES 32
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer AB {uint ab[];};
+layout(set=0,binding=1,std430) readonly buffer BB {uint bb[];};
+layout(set=0,binding=2,std430) buffer CB {uint cb[];};
+layout(push_constant) uniform Params {uint cfg[16];} par;
+float hf(uint x){return unpackHalf2x16(x).x;}
+uint hp(float x,float y){return packFloat2x16(f16vec2(x,y));}
+uint hsw(uint x,int mode){return mode==1?(x&65535u)*65537u:mode==2?(x>>16)*65537u:x;}
+uint hadd(uint a,uint b){precise f16vec2 z=unpackFloat2x16(a)+unpackFloat2x16(b);return packFloat2x16(z);}
+uint hmul(uint a,uint b){precise f16vec2 z=unpackFloat2x16(a)*unpackFloat2x16(b);return packFloat2x16(z);}
+uint hfma(uint a,uint b,uint c){precise f16vec2 z=fma(unpackFloat2x16(a),unpackFloat2x16(b),unpackFloat2x16(c));return packFloat2x16(z);}
+uint hminmax(uint a,uint b,bool mn){return packFloat2x16(mn?min(unpackFloat2x16(a),unpackFloat2x16(b)):max(unpackFloat2x16(a),unpackFloat2x16(b)));}
+uint lut(uint a,uint b,uint c,uint t){uint z=0u;for(uint i=0u;i<8u;i++)if((t&(1u<<i))!=0u)z|=((i&4u)!=0u?a:~a)&((i&2u)!=0u?b:~b)&((i&1u)!=0u?c:~c);return z;}
+uint prmt(uint a,uint sel,uint b){uint z=0u;for(uint i=0u;i<4u;i++){uint s=(sel>>(4u*i))&15u,q=((s&7u)<4u?a:b)>>((s&3u)*8u)&255u;if((s&8u)!=0u)q=(q&128u)!=0u?255u:0u;z|=q<<(8u*i);}return z;}
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SMXFP8 spirv_type(extensions=["SPV_EXT_float8"],capabilities=[4212],id=22,8,4214)
+spirv_instruction(id=124) SMXFP8 asFp8(uint8_t value);
+spirv_instruction(id=115) float16_t fp8ToHalf(SMXFP8 value);
+float df8(uint q){return float(fp8ToHalf(asFp8(uint8_t(q))));}
+
+spirv_instruction(id=115) SMXFP8 halfToFp8(float16_t value);
+spirv_instruction(id=124) uint8_t fp8Bits(SMXFP8 value);
+uint ef8(float z){return uint(fp8Bits(halfToFp8(float16_t(clamp(z,-448.0,448.0)))));}
+uint fp8unpack(uint v){return hp(df8(v&255u),df8((v>>8)&255u));}
+uint fp8pack(uint a,uint c){return ef8(hf(a))|(ef8(hf(a>>16))<<8)|((c&65535u)<<16);}
+uint mufu(uint v,bool rsq){float16_t z=float16_t(hf(v));return hp(float(rsq?inversesqrt(z):float16_t(1.0)/z),0.0)&65535u;}
+uint normhalf1042(uint v){return bb[0u+(0u|(((v>>3u)&1u)<<0u)|(((v>>4u)&1u)<<1u)|(((v>>5u)&1u)<<2u)|(((v>>10u)&1u)<<3u)|(((v>>11u)&1u)<<4u)|(((v>>12u)&1u)<<5u))]^(((v>>0u)&1u)*1u)^(((v>>1u)&1u)*2u)^(((v>>2u)&1u)*4u)^(((v>>6u)&1u)*8u)^(((v>>7u)&1u)*16u)^(((v>>8u)&1u)*32u)^(((v>>9u)&1u)*64u);}
+uint probword1042(uint v){return bb[64u+(0u|(((v>>5u)&1u)<<0u)|(((v>>6u)&1u)<<1u)|(((v>>7u)&1u)<<2u)|(((v>>8u)&1u)<<3u)|(((v>>9u)&1u)<<4u)|(((v>>10u)&1u)<<5u))]^(((v>>0u)&1u)*1u)^(((v>>1u)&1u)*2u)^(((v>>2u)&1u)*4u)^(((v>>3u)&1u)*8u)^(((v>>4u)&1u)*16u);}
+uint probhalf1042(uint v){return bb[128u+(0u|(((v>>1u)&1u)<<0u)|(((v>>7u)&1u)<<1u)|(((v>>8u)&1u)<<2u)|(((v>>9u)&1u)<<3u)|(((v>>10u)&1u)<<4u)|(((v>>11u)&1u)<<5u)|(((v>>12u)&1u)<<6u))]^(((v>>0u)&1u)*1u)^(((v>>2u)&1u)*2u)^(((v>>3u)&1u)*4u)^(((v>>4u)&1u)*8u)^(((v>>5u)&1u)*16u)^(((v>>6u)&1u)*32u);}
+uint probinv1042(uint v){return bb[256u+(0u|(((v>>7u)&1u)<<0u)|(((v>>8u)&1u)<<1u)|(((v>>9u)&1u)<<2u)|(((v>>10u)&1u)<<3u)|(((v>>11u)&1u)<<4u)|(((v>>12u)&1u)<<5u))]^(((v>>4u)&1u)*1u)^(((v>>5u)&1u)*2u)^(((v>>6u)&1u)*4u);}
+uint vword1042(uint v){return bb[320u+(0u|(((v>>5u)&1u)<<0u)|(((v>>6u)&1u)<<1u)|(((v>>7u)&1u)<<2u)|(((v>>8u)&1u)<<3u)|(((v>>9u)&1u)<<4u))]^(((v>>0u)&1u)*1u)^(((v>>1u)&1u)*2u)^(((v>>2u)&1u)*4u)^(((v>>3u)&1u)*8u)^(((v>>4u)&1u)*16u);}
+uint vhalf1042(uint v){return bb[352u+(0u|(((v>>1u)&1u)<<0u)|(((v>>7u)&1u)<<1u)|(((v>>8u)&1u)<<2u)|(((v>>9u)&1u)<<3u)|(((v>>10u)&1u)<<4u)|(((v>>11u)&1u)<<5u))]^(((v>>0u)&1u)*8u)^(((v>>2u)&1u)*16u)^(((v>>3u)&1u)*32u)^(((v>>4u)&1u)*1u)^(((v>>5u)&1u)*2u)^(((v>>6u)&1u)*4u);}
+
+shared uint exp1042[4096],v1042[1024],rcp1042[128];
+uint normPoly1042(uint coord){uint hi1042=normhalf1042(coord)-2048u;return (exp1042[hi1042/2u]>>((hi1042%2u)*16u))&65535u;}
+uint probPoly1042(uint outbyte){uint hi1042=probhalf1042(outbyte)-2048u;return (exp1042[hi1042/2u]>>((hi1042%2u)*16u))&65535u;}
+uint normalizedPair1042(uint byte){uint a=probPoly1042(byte),b=probPoly1042(byte+1u);uint x=rcp1042[probinv1042(byte)],y=rcp1042[probinv1042(byte+1u)];return hmul(a|(b<<16),x|(y<<16));}
+uint fetchV1042(uint base,uint byte){uint h=vhalf1042(byte);return (cb[base+h/2u]>>((h%2u)*16u))&65535u;}
+uint hadd1042(uint a,uint b){precise float16_t z=float16_t(hf(a))+float16_t(hf(b));return hp(float(z),0.0)&65535u;}
+uint root1042(uint t){uint r0=hadd1042(normPoly1042(t*64u+0u),normPoly1042(t*64u+16u));uint r1=hadd1042(normPoly1042(t*64u+32u),normPoly1042(t*64u+48u));uint r2=hadd1042(r0,r1);uint r3=hadd1042(normPoly1042(t*64u+8u),normPoly1042(t*64u+24u));uint r4=hadd1042(normPoly1042(t*64u+40u),normPoly1042(t*64u+56u));uint r5=hadd1042(r3,r4);uint r6=hadd1042(r2,r5);uint r7=hadd1042(normPoly1042(t*64u+2u),normPoly1042(t*64u+18u));uint r8=hadd1042(normPoly1042(t*64u+34u),normPoly1042(t*64u+50u));uint r9=hadd1042(r7,r8);uint r10=hadd1042(normPoly1042(t*64u+10u),normPoly1042(t*64u+26u));uint r11=hadd1042(normPoly1042(t*64u+42u),normPoly1042(t*64u+58u));uint r12=hadd1042(r10,r11);uint r13=hadd1042(r9,r12);uint r14=hadd1042(r6,r13);uint r15=hadd1042(normPoly1042(t*64u+4u),normPoly1042(t*64u+20u));uint r16=hadd1042(normPoly1042(t*64u+36u),normPoly1042(t*64u+52u));uint r17=hadd1042(r15,r16);uint r18=hadd1042(normPoly1042(t*64u+12u),normPoly1042(t*64u+28u));uint r19=hadd1042(normPoly1042(t*64u+44u),normPoly1042(t*64u+60u));uint r20=hadd1042(r18,r19);uint r21=hadd1042(r17,r20);uint r22=hadd1042(normPoly1042(t*64u+6u),normPoly1042(t*64u+22u));uint r23=hadd1042(normPoly1042(t*64u+38u),normPoly1042(t*64u+54u));uint r24=hadd1042(r22,r23);uint r25=hadd1042(normPoly1042(t*64u+14u),normPoly1042(t*64u+30u));uint r26=hadd1042(normPoly1042(t*64u+46u),normPoly1042(t*64u+62u));uint r27=hadd1042(r25,r26);uint r28=hadd1042(r24,r27);uint r29=hadd1042(r21,r28);uint r30=hadd1042(r14,r29);uint r31=hadd1042(normPoly1042(t*64u+1u),normPoly1042(t*64u+17u));uint r32=hadd1042(normPoly1042(t*64u+33u),normPoly1042(t*64u+49u));uint r33=hadd1042(r31,r32);uint r34=hadd1042(normPoly1042(t*64u+9u),normPoly1042(t*64u+25u));uint r35=hadd1042(normPoly1042(t*64u+41u),normPoly1042(t*64u+57u));uint r36=hadd1042(r34,r35);uint r37=hadd1042(r33,r36);uint r38=hadd1042(normPoly1042(t*64u+3u),normPoly1042(t*64u+19u));uint r39=hadd1042(normPoly1042(t*64u+35u),normPoly1042(t*64u+51u));uint r40=hadd1042(r38,r39);uint r41=hadd1042(normPoly1042(t*64u+11u),normPoly1042(t*64u+27u));uint r42=hadd1042(normPoly1042(t*64u+43u),normPoly1042(t*64u+59u));uint r43=hadd1042(r41,r42);uint r44=hadd1042(r40,r43);uint r45=hadd1042(r37,r44);uint r46=hadd1042(normPoly1042(t*64u+5u),normPoly1042(t*64u+21u));uint r47=hadd1042(normPoly1042(t*64u+37u),normPoly1042(t*64u+53u));uint r48=hadd1042(r46,r47);uint r49=hadd1042(normPoly1042(t*64u+13u),normPoly1042(t*64u+29u));uint r50=hadd1042(normPoly1042(t*64u+45u),normPoly1042(t*64u+61u));uint r51=hadd1042(r49,r50);uint r52=hadd1042(r48,r51);uint r53=hadd1042(normPoly1042(t*64u+7u),normPoly1042(t*64u+23u));uint r54=hadd1042(normPoly1042(t*64u+39u),normPoly1042(t*64u+55u));uint r55=hadd1042(r53,r54);uint r56=hadd1042(normPoly1042(t*64u+15u),normPoly1042(t*64u+31u));uint r57=hadd1042(normPoly1042(t*64u+47u),normPoly1042(t*64u+63u));uint r58=hadd1042(r56,r57);uint r59=hadd1042(r55,r58);uint r60=hadd1042(r52,r59);uint r61=hadd1042(r45,r60);uint r62=hadd1042(r30,r61); return r62;}
+void main(){
+ uint t=gl_LocalInvocationID.x,group=gl_WorkGroupID.x;
+ if(group>=par.cfg[12]*par.cfg[13])return;
+ uint base=332032u/4u+group*16640u;
+ for(uint i=t;i<4096u;i+=128u){
+  uint x=cb[base+1024u+i];
+  uint a=hmul(x,hp(0.017181396484375,0.017181396484375));
+  uint b=hminmax(a,hp(-0.55615234375,-0.55615234375),false);
+  uint c=hminmax(b,hp(0.55615234375,0.55615234375),true);
+  uint f=hfma(c,c^0x80008000u,hp(0.92724609375,0.92724609375));
+  uint y=hfma(c,f,hp(1.375,1.375));
+  exp1042[i]=(y*32u)&0x7fe07fe0u;
+ }
+ for(uint i=t;i<1024u;i+=128u){
+  uint a=fetchV1042(base,4u*i),b=fetchV1042(base,4u*i+1u);
+  uint c=fetchV1042(base,4u*i+2u),e=fetchV1042(base,4u*i+3u);
+  v1042[i]=fp8pack(a|(b<<16),fp8pack(c|(e<<16),0u));
+ }
+ barrier();
+ rcp1042[t]=mufu(root1042(t),false);
+ barrier();
+ for(uint i=t;i<2048u;i+=128u){
+  uint v=fp8pack(normalizedPair1042(4u*i),fp8pack(normalizedPair1042(4u*i+2u),0u));
+  cb[base+probword1042(i)]=v;
+ }
+ for(uint i=t;i<1024u;i+=128u)cb[base+vword1042(i)]=v1042[i];
+}

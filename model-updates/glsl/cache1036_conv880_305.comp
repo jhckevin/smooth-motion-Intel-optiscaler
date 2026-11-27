@@ -1,0 +1,150 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions=["SPV_KHR_float_controls"],capabilities=[4464],4459,16);
+spirv_execution_mode(extensions=["SPV_KHR_float_controls"],capabilities=[4466],4461,16);
+spirv_execution_mode(extensions=["SPV_KHR_float_controls"],capabilities=[4467],4462,16);
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x=32) in;
+layout(set=0,binding=0,std430) readonly buffer AB { uint a[]; };
+layout(set=0,binding=1,std430) readonly buffer BB { float16_t b[]; };
+layout(set=0,binding=2,std430) writeonly buffer CB { uint c[]; };
+struct Params {
+ uint W,H,IW,IH,CI,CO,N,K;
+ uint ib,ob,ol,activation;
+ uint totalCO,channelStart,inputOffset,outputOffset;
+};
+const Params p=Params(192u,108u,192u,108u,32u,32u,32u,288u,1u,1u,0u,1u,32u,0u,0u,0u);
+shared float16_t sa[256];
+shared float16_t sc[512];
+shared float bias32[128],tile32[128];
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SMXFP8 spirv_type(extensions=["SPV_EXT_float8"],capabilities=[4212],id=22,8,4214)
+spirv_instruction(id=124) SMXFP8 asFp8(uint8_t value);
+spirv_instruction(id=115) float16_t fp8ToHalf(SMXFP8 value);
+spirv_instruction(id=115) SMXFP8 halfToFp8(float16_t value);
+spirv_instruction(id=124) uint8_t fp8Bits(SMXFP8 value);
+float decode8(uint q){return float(fp8ToHalf(asFp8(uint8_t(q))));}
+uint encode8(float z){return uint(fp8Bits(halfToFp8(float16_t(clamp(z,-448.0,448.0)))));}
+float inputRow(int x,uint base){
+ if(x<0||x>=int(p.IW))return 0.0;
+ uint idx=base+uint(x)*8u,off=p.inputOffset+idx*p.ib,q=a[off/4u];
+ if(p.ib==2u)return unpackHalf2x16(q)[(off%4u)/2u];
+ return decode8((q>>((off%4u)*8u))&255u);
+ }
+
+float fixedToHalf32(uint v,uint sign,int exponent){
+ if(v==0u)return 0.0;
+ int msb=findMSB(v),e=msb+exponent-25+15;
+ int shift=e<=0?1-exponent:msb-10;uint q;
+ if(shift>32)q=0u;
+ else if(shift==32)q=v>0x80000000u?1u:0u;
+ else if(shift>0){q=v>>shift;uint rem=v-(q<<shift),mid=1u<<(shift-1);if(rem>mid||(rem==mid&&(q&1u)!=0u))q++;}
+ else q=v<<(-shift);
+ uint h;if(e<=0)h=q;else{if(q>=2048u){q>>=1;e++;}h=e>=31?31744u:(uint(e)<<10)|(q&1023u);}
+ return unpackHalf2x16(sign|h).x;
+}
+uint scaleFixed(uint bits,int exponent){
+ if((bits&0x7fffffffu)==0u)return 0u;
+ int shift=int((bits>>23u)&255u)-127-exponent+2;
+ uint mant=(bits&0x7fffffu)|0x800000u;
+ return shift>=0?mant<<uint(shift):shift<=-32?0u:mant>>uint(-shift);
+}
+float nvidiaDot(uint row,uint channel,uint k,float old){
+ uint prods[16];uint oldbits=floatBitsToUint(old);
+ int exponent=old==0.0?-200:int((oldbits>>23)&255u)-127;
+ for(uint z=0u;z<16u;z++){
+  float av=float(sa[gl_SubgroupID*128u+row*16u+z]),bv=float(b[(k+z)*p.N+channel]);
+  precise float prod=av*bv;prods[z]=floatBitsToUint(prod);
+  if(av!=0.0&&bv!=0.0)exponent=max(exponent,int((floatBitsToUint(av)>>23)&255u)+int((floatBitsToUint(bv)>>23)&255u)-254);
+ }
+ if(exponent== -200)return 0.0;
+ uint mag=scaleFixed(oldbits,exponent),pos=(oldbits>>31u)==0u?mag:0u,neg=(oldbits>>31u)!=0u?mag:0u;
+ for(uint z=0u;z<16u;z++){
+  uint v=prods[z],m=scaleFixed(v,exponent);
+  if((v>>31u)==0u)pos+=m;else neg+=m;
+ }
+ return fixedToHalf32(pos>=neg?pos-neg:neg-pos,pos>=neg?0u:32768u,exponent);
+}
+float parallelDot(uint row,uint channel,uint k,float old){
+ uint lane=gl_SubgroupInvocationID;
+ float av=float(sa[gl_SubgroupID*128u+row*16u+lane]),bv=float(b[(k+lane)*p.N+channel]);
+ int pair=(av==0.0||bv==0.0)?-200:int((floatBitsToUint(av)>>23)&255u)+int((floatBitsToUint(bv)>>23)&255u)-254;
+ int exponent=max(subgroupMax(pair),old==0.0?-200:int((floatBitsToUint(old)>>23)&255u)-127);
+ if(exponent== -200)return 0.0;
+ precise float prod=av*bv;uint bits=floatBitsToUint(prod),mag=scaleFixed(bits,exponent);
+ uint pos=subgroupAdd((bits>>31u)==0u?mag:0u),neg=subgroupAdd((bits>>31u)!=0u?mag:0u);
+ uint obits=floatBitsToUint(old),omag=scaleFixed(obits,exponent);
+ if((obits>>31u)==0u)pos+=omag;else neg+=omag;
+ return fixedToHalf32(pos>=neg?pos-neg:neg-pos,pos>=neg?0u:32768u,exponent);
+}
+const uint COORDS[288]=uint[288](16842751u,16908287u,16973823u,17039359u,17104895u,17170431u,17235967u,17301503u,17367039u,17432575u,17498111u,17563647u,17629183u,17694719u,17760255u,17825791u,17891327u,17956863u,18022399u,18087935u,18153471u,18219007u,18284543u,18350079u,18415615u,18481151u,18546687u,18612223u,18677759u,18743295u,18808831u,18874367u,16777471u,16843007u,16908543u,16974079u,17039615u,17105151u,17170687u,17236223u,17301759u,17367295u,17432831u,17498367u,17563903u,17629439u,17694975u,17760511u,17826047u,17891583u,17957119u,18022655u,18088191u,18153727u,18219263u,18284799u,18350335u,18415871u,18481407u,18546943u,18612479u,18678015u,18743551u,18809087u,16777727u,16843263u,16908799u,16974335u,17039871u,17105407u,17170943u,17236479u,17302015u,17367551u,17433087u,17498623u,17564159u,17629695u,17695231u,17760767u,17826303u,17891839u,17957375u,18022911u,18088447u,18153983u,18219519u,18285055u,18350591u,18416127u,18481663u,18547199u,18612735u,18678271u,18743807u,18809343u,16842496u,16908032u,16973568u,17039104u,17104640u,17170176u,17235712u,17301248u,17366784u,17432320u,17497856u,17563392u,17628928u,17694464u,17760000u,17825536u,17891072u,17956608u,18022144u,18087680u,18153216u,18218752u,18284288u,18349824u,18415360u,18480896u,18546432u,18611968u,18677504u,18743040u,18808576u,18874112u,16777216u,16842752u,16908288u,16973824u,17039360u,17104896u,17170432u,17235968u,17301504u,17367040u,17432576u,17498112u,17563648u,17629184u,17694720u,17760256u,17825792u,17891328u,17956864u,18022400u,18087936u,18153472u,18219008u,18284544u,18350080u,18415616u,18481152u,18546688u,18612224u,18677760u,18743296u,18808832u,16777472u,16843008u,16908544u,16974080u,17039616u,17105152u,17170688u,17236224u,17301760u,17367296u,17432832u,17498368u,17563904u,17629440u,17694976u,17760512u,17826048u,17891584u,17957120u,18022656u,18088192u,18153728u,18219264u,18284800u,18350336u,18415872u,18481408u,18546944u,18612480u,18678016u,18743552u,18809088u,16842497u,16908033u,16973569u,17039105u,17104641u,17170177u,17235713u,17301249u,17366785u,17432321u,17497857u,17563393u,17628929u,17694465u,17760001u,17825537u,17891073u,17956609u,18022145u,18087681u,18153217u,18218753u,18284289u,18349825u,18415361u,18480897u,18546433u,18611969u,18677505u,18743041u,18808577u,18874113u,16777217u,16842753u,16908289u,16973825u,17039361u,17104897u,17170433u,17235969u,17301505u,17367041u,17432577u,17498113u,17563649u,17629185u,17694721u,17760257u,17825793u,17891329u,17956865u,18022401u,18087937u,18153473u,18219009u,18284545u,18350081u,18415617u,18481153u,18546689u,18612225u,18677761u,18743297u,18808833u,16777473u,16843009u,16908545u,16974081u,17039617u,17105153u,17170689u,17236225u,17301761u,17367297u,17432833u,17498369u,17563905u,17629441u,17694977u,17760513u,17826049u,17891585u,17957121u,18022657u,18088193u,18153729u,18219265u,18284801u,18350337u,18415873u,18481409u,18546945u,18612481u,18678017u,18743553u,18809089u);
+shared float16_t cache1036[1152];
+void main(){
+ uint lane=gl_SubgroupInvocationID;
+ uint row=gl_SubgroupID*8u,col=gl_WorkGroupID.x*32u;
+ uint tileX=(gl_WorkGroupID.y%48u)*4u,tileY=(gl_WorkGroupID.y/48u)*4u;
+ for(uint t=gl_LocalInvocationID.x;t<288u;t+=32u){
+  uint pos=t/8u,cword=t%8u,x=pos%6u,y=pos/6u;
+  int gx=int(tileX*1u)+int(x)-1,gy=int(tileY*1u)+int(y)-1;uint bits=0u;
+  if(gx>=0&&gx<int(p.IW)&&gy>=0&&gy<int(p.IH))
+   bits=a[p.inputOffset/4u+(((cword/2u)*p.IH+uint(gy))*p.IW+uint(gx))*2u+cword%2u];
+  for(uint q=0u;q<4u;q++)cache1036[t*4u+q]=float16_t(decode8((bits>>(q*8u))&255u));
+ }
+ memoryBarrierShared();barrier();
+ coopmat<float16_t,gl_ScopeSubgroup,8,16,gl_MatrixUseA> ma;
+ coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> mb;
+ coopmat<float16_t,gl_ScopeSubgroup,8,16,gl_MatrixUseAccumulator> acc;
+ coopmat<float16_t,gl_ScopeSubgroup,8,16,gl_MatrixUseAccumulator> accB;
+ for(uint i=0u;i<8u;i++){acc[i]=float16_t(b[p.K*p.N+i*p.N+col+lane]);accB[i]=float16_t(b[p.K*p.N+i*p.N+col+16u+lane]);}
+ uint coordBase=(p.K+9u)*p.N;
+ bool rowZero[8];
+ for(uint k=0;k<p.K;k+=16u){
+  uint coord=COORDS[k+lane];int dy=int(coord<<24)>>24,dx=int(coord<<16)>>24,ch=int((coord>>16)&255u);bool use=(coord>>24)!=0u;
+  uint st=p.IW/p.W;int startX=int(tileX*st)+dx,y=int(tileY*st)+dy;bool rowValid=y>=0&&y<int(p.IH);
+  uint base=((uint(ch)/8u*p.IH+uint(y))*p.IW)*8u+uint(ch)%8u;
+  for(uint i=0u;i<8u;i++){
+   uint pix=row+i;
+   float16_t z=use?cache1036[(uint(int((pix/4u)*1u)+dy+1)*6u+uint(int((pix%4u)*1u)+dx+1))*p.CI+uint(ch)]:float16_t(0.0);
+   ma[i]=z;
+  }
+  coopMatLoad(mb,b,col*p.K+k,p.K,gl_CooperativeMatrixLayoutColumnMajor);
+  acc=coopMatMulAdd(ma,mb,acc);
+  coopMatLoad(mb,b,(col+16u)*p.K+k,p.K,gl_CooperativeMatrixLayoutColumnMajor);
+  accB=coopMatMulAdd(ma,mb,accB);
+  for(uint i=0u;i<8u;i++){acc[i]=float16_t(float16_t(acc[i]));accB[i]=float16_t(float16_t(accB[i]));}
+ }
+ coopmat<float16_t,gl_ScopeSubgroup,8,16,gl_MatrixUseAccumulator> finalHalf=coopmat<float16_t,gl_ScopeSubgroup,8,16,gl_MatrixUseAccumulator>(acc);
+ coopMatStore(finalHalf,sc,gl_SubgroupID*256u,16,gl_CooperativeMatrixLayoutRowMajor);
+ coopMatStore(accB,sc,gl_SubgroupID*256u+128u,16,gl_CooperativeMatrixLayoutRowMajor);
+ subgroupMemoryBarrierShared();subgroupBarrier();
+ uint pack=p.ob==1u?4u:2u;
+ for(uint block830=0u;block830<2u;block830++)for(uint j=lane;j<128u/pack;j+=16u){
+  uint rr=j/(16u/pack),cc=(j%(16u/pack))*pack;
+  uint localPixel=row+rr,pix=(tileY+localPixel/4u)*p.W+tileX+localPixel%4u,oc=col+cc+block830*16u;
+  if(pix>=p.W*p.H||oc>=p.CO)continue;
+  uint bits=0u;
+  for(uint q=0u;q<pack;q++){
+   float16_t z=sc[gl_SubgroupID*256u+block830*128u+rr*16u+cc+q];
+   if(p.activation!=0u&&z<float16_t(0.0))z=float16_t(z*b[(p.K+8u)*p.N+oc+q]);
+   uint v=p.ob==1u?encode8(float(z)):(packHalf2x16(vec2(float(z),0.0))&65535u);
+   if(p.ob==2u&&(v&32767u)==0u)v=0u;
+   bits|=v<<(q*p.ob*8u);
+  }
+  uint ch=p.channelStart+oc;
+  uint idx=p.ol==1u?pix*p.totalCO+ch:(ch/8u*p.H*p.W+pix)*8u+ch%8u;
+  c[(p.outputOffset+idx*p.ob)/4u]=bits;
+ }
+}

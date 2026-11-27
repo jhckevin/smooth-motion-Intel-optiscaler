@@ -1,0 +1,7 @@
+# Windows x86_64 preview validation
+
+- Built the snapshot on Windows x64 with MSVC 2022. Both the provider DLL and FP16 Vulkan/XMX worker were compiled from the included sources. The release bundles a separately sourced, unmodified official OptiScaler v0.9.3 host.
+- The model importer was tested on the Windows build server and on the B390 laptop with Windows PowerShell. It verified the official R996 Full ZIP, reused 229 files by content hash, applied eight integration updates and verified all 237 output files.
+- On B390 the packaged OptiScaler host logged a successful load of the custom provider from the configured path, creation of the D3D12 FG swapchain and successful frame-generation context creation. The 1080p visible test did not gain foreground and exited before submitting the workload. This test supplies no display FPS.
+- In a separate B390 offscreen test using the integration's native test client, the packaged worker and imported model produced one 1920x1080 midpoint. The maximum channel difference from the frozen reference was zero. This is one synthetic input pair; it does not establish visual equivalence across games.
+- Prior 300-second simulated runs used a different development host. Their results in the README are context only. End-to-end presentation with the official host in a particular game, sustained 59.5 FPS, additional latency below 35 ms and incremental package power below 3 W remain unverified.

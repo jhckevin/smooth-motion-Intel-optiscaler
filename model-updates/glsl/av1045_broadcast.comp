@@ -1,0 +1,92 @@
+#version 450
+#define LANES 32
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x=16) in;
+layout(set=0,binding=0,std430) readonly buffer AB {uint ab[];};
+layout(set=0,binding=1,std430) readonly buffer BB {uint bb[];};
+layout(set=0,binding=2,std430) buffer CB {uint cb[];};
+layout(push_constant) uniform Params {uint cfg[16];} par;
+
+shared uint sm[4096],sh[LANES];
+shared float16_t maData[LANES/32*256],mbData[LANES/32*512];
+shared float mcData[LANES/32*128];
+float hf(uint x){return unpackHalf2x16(x).x;}
+uint hp(float x,float y){return packFloat2x16(f16vec2(x,y));}
+uint hsw(uint x,int mode){return mode==1?(x&65535u)*65537u:mode==2?(x>>16)*65537u:x;}
+uint hadd(uint a,uint b){precise f16vec2 z=unpackFloat2x16(a)+unpackFloat2x16(b);return packFloat2x16(z);}
+uint hmul(uint a,uint b){precise f16vec2 z=unpackFloat2x16(a)*unpackFloat2x16(b);return packFloat2x16(z);}
+uint hfma(uint a,uint b,uint c){precise f16vec2 z=fma(unpackFloat2x16(a),unpackFloat2x16(b),unpackFloat2x16(c));return packFloat2x16(z);}
+uint hminmax(uint a,uint b,bool mn){return packFloat2x16(mn?min(unpackFloat2x16(a),unpackFloat2x16(b)):max(unpackFloat2x16(a),unpackFloat2x16(b)));}
+uint lut(uint a,uint b,uint c,uint t){uint z=0u;for(uint i=0u;i<8u;i++)if((t&(1u<<i))!=0u)z|=((i&4u)!=0u?a:~a)&((i&2u)!=0u?b:~b)&((i&1u)!=0u?c:~c);return z;}
+uint prmt(uint a,uint sel,uint b){uint z=0u;for(uint i=0u;i<4u;i++){uint s=(sel>>(4u*i))&15u,q=((s&7u)<4u?a:b)>>((s&3u)*8u)&255u;if((s&8u)!=0u)q=(q&128u)!=0u?255u:0u;z|=q<<(8u*i);}return z;}
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SMXFP8 spirv_type(extensions=["SPV_EXT_float8"],capabilities=[4212],id=22,8,4214)
+spirv_instruction(id=124) SMXFP8 asFp8(uint8_t value);
+spirv_instruction(id=115) float16_t fp8ToHalf(SMXFP8 value);
+float df8(uint q){return float(fp8ToHalf(asFp8(uint8_t(q))));}
+
+uint ef8(float z){uint s=(floatBitsToUint(z)>>24)&128u;float v=min(abs(z),448.0);if(v<0.015625)return s|uint(roundEven(v*512.0));int e=int((floatBitsToUint(v)>>23)&255u)-127;uint q=uint(roundEven(v*exp2(float(3-e))));if(q==16u){q=8u;e++;}return s|min(126u,uint(e+7)*8u+q-8u);}
+uint fp8unpack(uint v){return hp(df8(v&255u),df8((v>>8)&255u));}
+uint fp8pack(uint a,uint c){return ef8(hf(a))|(ef8(hf(a>>16))<<8)|((c&65535u)<<16);}
+uint mufu(uint v,bool rsq){uint idx=(rsq?0u:65536u)+(v&65535u),off=66560u+idx*2u;return (bb[off/4u]>>((off%4u)*8u))&65535u;}
+uint cn(int off){
+ if(off==0x380)return 96u;if(off==0x384)return 54u;
+ if(off==0x388)return 0x200000u;if(off==0x390)return par.cfg[2]*65537u;if(off==0x392)return par.cfg[2];
+ if(off==0x398)return 0x10000u;if(off==0x3a0)return 0x400000u;return 0u;
+}
+uint ld(uint64_t aa,int size){
+ uint a=uint(aa),v;
+ if(a>=0x200000u&&a+uint(size)<=0x200000u+66560u){a-=0x200000u;v=bb[a/4u];}
+ else if(a>=0x10000u&&a+uint(size)<=0x10000u+331776u){a-=0x10000u;v=ab[a/4u];}
+ else{atomicOr(cb[331780u/4u-1u],1u);return 0u;}
+ return size==2?(v>>((a%4u)*8u))&65535u:v;
+}
+void st(uint64_t aa,uint v,int size){
+ uint a=uint(aa);if(a<0x400000u||a+uint(size)>0x400000u+331780u-4u){atomicOr(cb[331780u/4u-1u],2u);return;}
+ a-=0x400000u;uint shift=(a%4u)*8u,mask=65535u<<shift;
+ atomicAnd(cb[a/4u],~mask);atomicOr(cb[a/4u],(v&65535u)<<shift);
+}
+
+ 
+ uint base,warp;
+ uint readAt(uint slot,uint lane){if(slot==0xffffffffu)return 0u;uint root=(slot&0x80000000u)!=0u?par.cfg[6]:base;return cb[root+(slot&0x7fffffffu)*32u+warp+lane];}
+uint readDynamic(uint slot,uint lane){return cb[base+slot*32u+warp+lane];}
+uint readStatic(uint slot,uint lane){return cb[par.cfg[6]+(slot&0x7fffffffu)*32u+warp+lane];}
+ void main(){
+ uint lane=gl_LocalInvocationIndex;warp=(gl_WorkGroupID.z%1u)*32u;
+ uint group=gl_WorkGroupID.y*par.cfg[12]+gl_WorkGroupID.x;base=332032u/4u+group*16640u;
+ uint at=284320u+(gl_WorkGroupID.z/1u)*36u,at1=at+18u;
+ coopmat<float16_t,gl_ScopeSubgroup,8,16,gl_MatrixUseA> x;
+ coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> y;
+ coopmat<float16_t,gl_ScopeSubgroup,8,16,gl_MatrixUseAccumulator> acc0,acc1;
+ for(uint i=0u;i<8u;i++){
+  acc0[i]=float16_t(0.0);
+  acc1[i]=float16_t(0.0);
+ }
+ for(uint k=0u;k<2u;k++){
+  uint p=at+2u+k*8u,q=at1+2u+k*8u;
+  for(uint step=0u;step<2u;step++){
+   uint yWord1045[8];
+   for(uint j=0u;j<8u;j++){uint word=0u;if((lane&1u)==0u)word=readDynamic(bb[p+step*2u+j%2u],(lane/2u)*4u+j/2u);yWord1045[j]=subgroupShuffle(word,lane&~1u);}
+
+   for(uint i=0u;i<8u;i++){uint v=0u;if((lane&3u)==0u)v=readDynamic(bb[p+4u+step],i*4u+lane/4u);v=subgroupShuffle(v,lane&~3u);x[i]=float16_t(df8((v>>((lane%4u)*8u))&255u));}
+   for(uint i=0u;i<16u;i++){uint kk=lane%2u+(i/2u)*2u,m=lane/2u+(i%2u)*8u;uint v=yWord1045[(i/4u)*2u+i%2u];y[i]=float16_t(df8((v>>((kk%4u)*8u))&255u));}
+   acc0=coopMatMulAdd(x,y,acc0);
+   for(uint i=0u;i<8u;i++){uint v=0u;if((lane&3u)==0u)v=readDynamic(bb[q+4u+step],i*4u+lane/4u);v=subgroupShuffle(v,lane&~3u);x[i]=float16_t(df8((v>>((lane%4u)*8u))&255u));}
+   
+   acc1=coopMatMulAdd(x,y,acc1);
+  }
+  for(uint i=0u;i<8u;i++){acc0[i]=float16_t(acc0[i]);acc1[i]=float16_t(acc1[i]);}
+  uint dest=bb[p+6u+(lane>=8u?1u:0u)];
+  if(dest!=0xffffffffu)for(uint i=0u;i<4u;i++)cb[base+dest*32u+warp+(lane%8u)*4u+i]=hp(acc0[2u*i],acc0[2u*i+1u]);
+  dest=bb[q+6u+(lane>=8u?1u:0u)];
+  if(dest!=0xffffffffu)for(uint i=0u;i<4u;i++)cb[base+dest*32u+warp+(lane%8u)*4u+i]=hp(acc1[2u*i],acc1[2u*i+1u]);
+ }
+}
